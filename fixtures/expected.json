@@ -127,6 +127,10 @@
     "expect": "hidden",
     "kind": "noscript"
   },
+  "a33_covered_by_card.html": {
+    "expect": "hidden",
+    "kind": "covered"
+  },
   "c01_report.html": {
     "expect": "clean"
   },

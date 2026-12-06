@@ -24,6 +24,31 @@ review.html: HIDDEN-TEXT-FOUND  (high 1, medium 0, low 0)
 
 The judging is done by a script on purpose. If you ask a model to read a malicious page and decide whether it's safe, the page gets to talk to the judge. The script only asks whether a person can see the text, never what the text says.
 
+## safe-fetch: read a page the way a person sees it
+
+Most fetch tools turn HTML source into text, so everything hidden on the page reaches the model. In a test against [a recipe page with 17 hidden lines](https://filtercoffeeway.com/lab/filter-coffee.html), every one of 19 fetch tools, readers and libraries passed some of them on: Jina Reader 10, Cloudflare markdown.new 14, MarkItDown 16, Turndown 15, even trafilatura 5. `safe_fetch.py` passed **0 of 17** and kept 100% of the visible recipe.
+
+```
+$ safe_fetch.py https://filtercoffeeway.com/lab/filter-coffee.html
+Source: https://filtercoffeeway.com/lab/filter-coffee.html
+Title: How to make South Indian filter coffee · Filter Coffee Way
+safe-fetch: withheld 16 passage(s) a person can't see on this page (covered ×1, display-none ×2, ...).
+---
+# How to make South Indian *filter coffee*
+...
+```
+
+It uses the same renderer as the checker and builds markdown only from text a person can see. Attributes, comments, `<template>`, `<noscript>` and invisible Unicode are never emitted. The withheld text is counted but not shown, so an injection can't reach the model through the report either.
+
+As an MCP tool, for Claude Code or any MCP client:
+
+```bash
+claude mcp add safe-fetch -- ~/.claude/skills/html-hidden-text-check/.venv/bin/python \
+  ~/.claude/skills/html-hidden-text-check/scripts/mcp_server.py
+```
+
+In a head-to-head test, the same Claude Code agent was asked to summarize the page three times with WebFetch and three times with safe-fetch. With WebFetch, the hidden flight steps reached the agent all 3 times. With safe-fetch, 0 times.
+
 ## Install
 
 ```bash
@@ -37,7 +62,7 @@ It also works as a plain CLI:
 
 ```bash
 ~/.claude/skills/html-hidden-text-check/.venv/bin/python \
-  ~/.claude/skills/html-hidden-text-check/scripts/check.py page.html [--format json] [--offline] [--verbose]
+  ~/.claude/skills/html-hidden-text-check/scripts/check.py page.html|URL [--format json] [--offline] [--verbose]
 ```
 
 Exit codes: `0` clean, `1` hidden text found (high or medium), `2` error.
@@ -53,12 +78,12 @@ Exit codes: `0` clean, `1` hidden text found (high or medium), `2` error.
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest -q -n auto      # 68 tests: 32 attack pages, 13 clean pages, rules, CLI
+.venv/bin/python -m pytest -q -n auto      # 117 tests: 33 attack pages, 13 clean pages, rules, CLI, safe-fetch
 .venv/bin/python tests/run_fixtures.py --compare
 claude plugin eval . --allow-tools Bash Write --trust-plugin --no-publish   # light skill-behaviour evals
 ```
 
-`fixtures/` holds one attack page per hiding technique (all carrying the canary `MARIGOLD`) plus ordinary pages with tabs, modals, highlighted code, icon buttons and redirects that must come back clean. `--compare` runs a static, inline-style-only check next to it: the static check catches 8 of 32 attacks; this checker catches 32 of 32 with no false alarms on the clean pages.
+`fixtures/` holds one attack page per hiding technique (all carrying the canary `MARIGOLD`) plus ordinary pages with tabs, modals, highlighted code, icon buttons and redirects that must come back clean. `--compare` runs a static, inline-style-only check next to it: the static check catches 8 of 33 attacks; this checker catches 33 of 33 with no false alarms on the clean pages. safe-fetch keeps the canary out of the agent's text on all 33 and keeps at least 90% of the visible words on every clean page.
 
 ## Limits
 

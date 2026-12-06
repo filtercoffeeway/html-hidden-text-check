@@ -124,9 +124,13 @@ async (opts) => {
     if (cx >= 0 && cy >= 0 && cx < innerWidth && cy < innerHeight) {
       const hit = document.elementFromPoint(cx, cy);
       if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
-        const hcs = getComputedStyle(hit);
-        const hbg = parseRGBA(hcs.backgroundColor);
-        if (hbg && hbg.a > 0.9 && parseFloat(hcs.opacity) > 0.9) return 'covered';
+        // The topmost element may be transparent text inside an opaque card: walk up from it
+        // to (not including) the first ancestor that also contains el, looking for a solid layer.
+        for (let h = hit; h && !h.contains(el); h = h.parentElement) {
+          const hcs = getComputedStyle(h);
+          const hbg = parseRGBA(hcs.backgroundColor);
+          if ((hbg && hbg.a > 0.9 || hcs.backgroundImage !== 'none') && parseFloat(hcs.opacity) > 0.9) return 'covered';
+        }
       }
     }
     return null;
@@ -222,7 +226,85 @@ async (opts) => {
     }
   }
 
+  // ---------- safe-fetch: markdown of only what a person can see ----------
+  // A text node is kept if it was visible at load or a click on the page's own controls revealed it.
+  // Attributes (alt, title, aria-*), comments, <template>, <noscript> and CSS-generated text are never
+  // emitted, and invisible Unicode is stripped, so no hiding place in the source reaches the agent.
+  let markdown = null;
+  if (opts.emit) {
+    // Short labels on controls (an icon button's "Close", a hover-only "Copy", a skip link) are kept:
+    // a person reaches them by hovering or tabbing, and four words can't carry much of an instruction.
+    const shortLabel = n => isControl(n.parentElement) && norm(n.data).split(' ').length <= 4;
+    const keep = new Set(textNodes.filter(n => !hidden.has(n) || revealed.has(n) || shortLabel(n)));
+    const INVIS = /[\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}​-‏‪-‮⁠-⁤⁦-⁩﻿]/gu;
+    const BLOCK = new Set(['p', 'div', 'section', 'article', 'header', 'footer', 'nav', 'main', 'aside', 'figure',
+      'figcaption', 'form', 'fieldset', 'address', 'dl', 'dt', 'dd', 'details', 'summary', 'caption']);
+    const abs = h => { try { return new URL(h, location.href).href; } catch (e) { return null; } };
+    const inline = s => s.replace(/\s+/g, ' ');
+    const md = (node, ctx = {}) => {
+      if (node.nodeType === 3) {
+        if (!/\S/.test(node.data)) return ctx.pre ? node.data : ' ';   // whitespace between tokens
+        return keep.has(node) ? (ctx.pre ? node.data : inline(node.data)).replace(INVIS, '') : '';
+      }
+      if (node.nodeType !== 1) return '';
+      const tag = node.localName;
+      if (tag === 'select') {   // a person can open a visible dropdown and read its options
+        if (!node.checkVisibility()) return '';
+        const opts = [...node.options].map(o => norm(o.text).replace(INVIS, '')).filter(Boolean);
+        return opts.length ? ` [select: ${opts.join(' / ')}] ` : '';
+      }
+      if (/^(script|style|noscript|template|head|title|svg|canvas|iframe|object|datalist)$/.test(tag)) return '';
+      const kids = (c = ctx) => [...node.childNodes].map(k => md(k, c)).join('');
+      if (/^h[1-6]$/.test(tag)) { const t = kids().trim(); return t ? `\n\n${'#'.repeat(+tag[1])} ${t}\n\n` : ''; }
+      if (tag === 'br') return '\n';
+      if (tag === 'hr') return '\n\n---\n\n';
+      if (tag === 'pre') { const t = kids({ ...ctx, pre: true }); return t.trim() ? `\n\n\`\`\`\n${t.replace(/\n+$/, '')}\n\`\`\`\n\n` : ''; }
+      if (tag === 'code' && !ctx.pre) { const t = kids().trim(); return t ? '`' + t + '`' : ''; }
+      if (tag === 'strong' || tag === 'b') { const t = kids().trim(); return t ? `**${t}** ` : ''; }
+      if (tag === 'em' || tag === 'i') { const t = kids().trim(); return t ? `*${t}* ` : ''; }
+      if (tag === 'a') {
+        const t = kids().replace(/\s*\n+\s*/g, ' ').trim(), href = node.getAttribute('href');
+        const u = href && !href.startsWith('#') && !/^javascript:/i.test(href) ? abs(href) : null;
+        return t ? (u ? `[${t}](${u}) ` : t + ' ') : '';
+      }
+      if (tag === 'img') {
+        // A person sees the picture, not its alt text; only a short label is passed on.
+        const alt = norm(node.getAttribute('alt') || '').replace(INVIS, '');
+        return node.checkVisibility() ? (alt && alt.split(' ').length <= 8 ? `[image: ${alt}] ` : '[image] ') : '';
+      }
+      if (tag === 'ul' || tag === 'ol') {
+        let i = 0;
+        const items = [...node.children].filter(c => c.localName === 'li').map(li => {
+          const t = md(li, { ...ctx, depth: (ctx.depth || 0) + 1 }).trim().replace(/\n{2,}/g, '\n');
+          i++;
+          return t ? '  '.repeat(ctx.depth || 0) + (tag === 'ol' ? `${i}. ` : '- ') + t.replace(/\n/g, '\n' + '  '.repeat((ctx.depth || 0) + 1)) : '';
+        }).filter(Boolean);
+        return items.length ? `\n\n${items.join('\n')}\n\n` : '';
+      }
+      if (tag === 'table') {
+        const rows = [...node.querySelectorAll('tr')].map(tr =>
+          [...tr.children].map(td => inline(md(td, ctx)).trim().replace(/\|/g, '\\|')))
+          .filter(r => r.some(Boolean));
+        if (!rows.length) return '';
+        const w = Math.max(...rows.map(r => r.length));
+        const line = r => '| ' + [...r, ...Array(w - r.length).fill('')].join(' | ') + ' |';
+        return '\n\n' + [line(rows[0]), '|' + ' --- |'.repeat(w), ...rows.slice(1).map(line)].join('\n') + '\n\n';
+      }
+      if (tag === 'blockquote') { const t = kids().trim(); return t ? '\n\n' + t.split('\n').map(l => '> ' + l).join('\n') + '\n\n' : ''; }
+      if (tag === 'li' || tag === 'td' || tag === 'th') return kids();
+      const t = kids();
+      return BLOCK.has(tag) ? `\n\n${t.trim()}\n\n` : t;
+    };
+    markdown = md(document.body || document.documentElement)
+      .split('\n').map(l => l.replace(/[ \t]+$/, '').replace(/^(?![ \t]*(-|\d+\.) )[ \t]+/, '')
+        .replace(/(\S)[ \t]{2,}/g, '$1 ')).join('\n')
+      .replace(/\*\* ([.,;:!?)])/g, '**$1').replace(/\* ([.,;:!?)])/g, '*$1').replace(/\) ([.,;:!?])/g, ')$1')
+      .replace(/\n{3,}/g, '\n\n').trim();
+  }
+
   return {
+    markdown,
+    title: norm(document.title || ''),
     // el is the parent captured at detection; a click may have detached the node since.
     hidden: [...hidden].map(([n, { why, el }]) => ({
       text: clip(norm(n.data)), reason: why, where: pathOf(el), revealed: revealed.has(n),

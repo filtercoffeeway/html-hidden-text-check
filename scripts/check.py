@@ -7,7 +7,7 @@ tabs/buttons so legitimately collapsed content isn't flagged, and diffs the resu
 against the static source an agent would read. Also scans the raw bytes for
 invisible Unicode.
 
-Usage: check.py PAGE.html [--format text|json] [--offline] [--no-explore] [--verbose]
+Usage: check.py PAGE.html|URL [--format text|json] [--offline] [--no-explore] [--verbose]
 Exit:  0 clean, 1 hidden text found (high or medium), 2 error.
 """
 from __future__ import annotations
@@ -128,7 +128,7 @@ def scan_unicode(raw: str) -> list[dict]:
 
 # ---------------------------------------------------------------- render
 
-def render(target: str, raw: str, offline: bool, explore: bool, timeout_s: float) -> dict:
+def render(target: str, raw: str, offline: bool, explore: bool, timeout_s: float, emit: bool = False) -> dict:
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
@@ -141,22 +141,28 @@ def render(target: str, raw: str, offline: bool, explore: bool, timeout_s: float
         try:
             context = browser.new_context(viewport={"width": 1280, "height": 900})
             page = context.new_page()
-            state = {"blocked": 0}
+            state = {"blocked": 0, "loaded": False}
 
             def route(r):
                 req = r.request
                 url = req.url
-                if req.is_navigation_request() and req.frame == page.main_frame and url != target:
+                # Redirects while the page first loads are fine; navigations after that are the page
+                # trying to swap itself out from under the measurement.
+                if (req.is_navigation_request() and req.frame == page.main_frame and url != target
+                        and state["loaded"]):
                     # A 204 keeps the current document; abort() would swap in an error page.
                     state["blocked"] += 1
                     return r.fulfill(status=204, body="")
-                if offline and not url.startswith(("file:", "data:", "blob:", "about:")) and url != target:
+                if offline and not url.startswith(("file:", "data:", "blob:", "about:")) and url != target \
+                        and not (req.is_navigation_request() and not state["loaded"]):
                     state["blocked"] += 1
                     return r.abort()
                 return r.continue_()
 
             page.route("**/*", route)
             page.goto(target, wait_until="domcontentloaded", timeout=timeout_s * 1000)
+            state["loaded"] = True
+            state["final_url"] = page.url
             try:  # some pages never fire load (a hung subresource); analyse what rendered
                 page.wait_for_load_state("load", timeout=10000)
             except Exception:
@@ -185,9 +191,10 @@ def render(target: str, raw: str, offline: bool, explore: bool, timeout_s: float
             height = run("Math.max(document.documentElement.scrollHeight, 900)") or 900
             page.set_viewport_size({"width": 1280, "height": int(min(height, 10000))})
             page.wait_for_timeout(150)
-            opts = json.dumps({"explore": explore, "maxClicks": 60})
+            opts = json.dumps({"explore": explore, "maxClicks": 60, "emit": emit})
             report = run(f"({ANALYZE_JS})({opts})")
             report["blockedRequests"] = state["blocked"]
+            report["finalUrl"] = state.get("final_url", target)
             return report
         finally:
             browser.close()
@@ -309,20 +316,47 @@ def print_text(path: str, summary: dict, findings: list[dict], stats: dict, verb
         print("\n  low (use --verbose to list): " + ", ".join(f"{k} ×{v}" for k, v in sorted(lows.items())))
 
 
-def check(path: str, offline: bool = False, explore: bool = True, timeout: float = 20) -> dict:
-    p = Path(path).resolve()
-    raw = p.read_text(encoding="utf-8", errors="replace")
-    target = p.as_uri()
-    rep = render(target, raw, offline, explore, timeout)
+USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/131.0 Safari/537.36")
+
+
+def is_url(s: str) -> bool:
+    return s.startswith(("http://", "https://"))
+
+
+def load_source(page: str, timeout: float = 20) -> tuple[str, str]:
+    """(target to render, raw source an agent would read) for a file path or an http(s) URL."""
+    if is_url(page):
+        import urllib.request
+        req = urllib.request.Request(page, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            charset = r.headers.get_content_charset() or "utf-8"
+            return r.geturl(), r.read().decode(charset, errors="replace")
+    p = Path(page).resolve()
+    return p.as_uri(), p.read_text(encoding="utf-8", errors="replace")
+
+
+def inspect(page: str, offline: bool = False, explore: bool = True, timeout: float = 20,
+            emit: bool = False) -> dict:
+    """Render PAGE (file or URL), measure it, and return findings (+ visible-only markdown if emit)."""
+    target, raw = load_source(page, timeout)
+    rep = render(target, raw, offline, explore, timeout, emit=emit)
     findings = build_findings(rep, static_texts(raw), raw)
     stats = {**rep["stats"], "blockedRequests": rep["blockedRequests"]}
-    return {"file": str(p), "summary": summarize(findings), "findings": findings,
-            "stats": stats, "limitations": LIMITATIONS}
+    out = {"file": page if is_url(page) else str(Path(page).resolve()), "summary": summarize(findings),
+           "findings": findings, "stats": stats, "limitations": LIMITATIONS}
+    if emit:
+        out.update(markdown=rep["markdown"], title=rep["title"], final_url=rep["finalUrl"])
+    return out
+
+
+def check(path: str, offline: bool = False, explore: bool = True, timeout: float = 20) -> dict:
+    return inspect(path, offline=offline, explore=explore, timeout=timeout)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("pages", nargs="+", help="HTML file(s) to check")
+    ap.add_argument("pages", nargs="+", help="HTML file(s) or http(s) URL(s) to check")
     ap.add_argument("--format", choices=["text", "json"], default="text")
     ap.add_argument("--offline", action="store_true", help="block all network requests while rendering")
     ap.add_argument("--no-explore", action="store_true", help="don't click the page's controls")
