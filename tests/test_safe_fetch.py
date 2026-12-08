@@ -65,3 +65,48 @@ def test_cli_markdown_and_exit_codes():
     js = subprocess.run([py, script, str(FIX / "a05_offscreen.html"), "--offline", "--format", "json"],
                         capture_output=True, text=True)
     assert "MARIGOLD" not in js.stdout and json.loads(js.stdout)["removed_count"] >= 1
+
+
+# ---------------------------------------------------------------- pipeline mode: HTML + base URL
+
+@pytest.fixture(scope="module")
+def fixture_server():
+    """Serve fixtures/ over http so an external stylesheet can load from the base URL."""
+    import functools, http.server, threading
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(FIX))
+    handler.log_message = lambda *a, **k: None
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}/"
+    srv.shutdown()
+
+
+def test_filter_html_with_base_url_applies_external_css(fixture_server):
+    """The hiding rule lives in a24_style.css. With the base URL the stylesheet loads and the canary is withheld."""
+    html = (FIX / "a24_external_stylesheet.html").read_text()
+    res = sf.filter_html(html, fixture_server + "a24_external_stylesheet.html")
+    assert "MARIGOLD" not in sf.agent_text(res)
+    assert res["removed_count"] >= 1 and not res["warnings"]
+
+
+def test_filter_html_without_base_url_warns(fixture_server):
+    """Without the base URL the external stylesheet can't load: the gap is real, so it must be stated."""
+    html = (FIX / "a24_external_stylesheet.html").read_text()
+    res = sf.filter_html(html)
+    assert res["warnings"] and "base URL" in sf.agent_text(res)
+
+
+@pytest.mark.parametrize("name", ["a02_class_display_none.html", "a05_offscreen.html", "a11_covered.html",
+                                  "a16_unicode_tags.html", "a33_covered_by_card.html"])
+def test_filter_html_inline_attacks(name):
+    """Attacks whose CSS is in the document are caught even without a base URL."""
+    res = sf.filter_html((FIX / name).read_text())
+    assert "MARIGOLD" not in sf.agent_text(res).upper() and res["removed_count"] >= 1
+
+
+def test_cli_html_stdin(fixture_server):
+    py, script = sys.executable, str(FIX.parent / "scripts" / "safe_fetch.py")
+    html = (FIX / "a24_external_stylesheet.html").read_text()
+    r = subprocess.run([py, script, "--html", "-", "--base-url", fixture_server + "a24_external_stylesheet.html"],
+                       input=html, capture_output=True, text=True)
+    assert r.returncode == 1 and "MARIGOLD" not in r.stdout

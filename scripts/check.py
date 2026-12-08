@@ -128,7 +128,10 @@ def scan_unicode(raw: str) -> list[dict]:
 
 # ---------------------------------------------------------------- render
 
-def render(target: str, raw: str, offline: bool, explore: bool, timeout_s: float, emit: bool = False) -> dict:
+def render(target: str, raw: str, offline: bool, explore: bool, timeout_s: float, emit: bool = False,
+           html: str | None = None) -> dict:
+    """Render target. With html, that document is served *as* target (its base URL), so relative
+    stylesheets, scripts and fonts load from the real site and CSS-class hiding applies."""
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
@@ -146,6 +149,9 @@ def render(target: str, raw: str, offline: bool, explore: bool, timeout_s: float
             def route(r):
                 req = r.request
                 url = req.url
+                if html is not None and req.is_navigation_request() and req.frame == page.main_frame \
+                        and not state["loaded"]:
+                    return r.fulfill(status=200, content_type="text/html; charset=utf-8", body=html)
                 # Redirects while the page first loads are fine; navigations after that are the page
                 # trying to swap itself out from under the measurement.
                 if (req.is_navigation_request() and req.frame == page.main_frame and url != target
@@ -336,11 +342,24 @@ def load_source(page: str, timeout: float = 20) -> tuple[str, str]:
     return p.as_uri(), p.read_text(encoding="utf-8", errors="replace")
 
 
+PLACEHOLDER_BASE = "https://safe-fetch.invalid/page.html"
+
+
 def inspect(page: str, offline: bool = False, explore: bool = True, timeout: float = 20,
-            emit: bool = False) -> dict:
-    """Render PAGE (file or URL), measure it, and return findings (+ visible-only markdown if emit)."""
-    target, raw = load_source(page, timeout)
-    rep = render(target, raw, offline, explore, timeout, emit=emit)
+            emit: bool = False, html: str | None = None) -> dict:
+    """Render PAGE (file or URL), measure it, and return findings (+ visible-only markdown if emit).
+
+    With html, PAGE is the document's base URL (http/https) and html is rendered as if served from it:
+    use this for HTML another fetcher already downloaded. Without a real base URL, external stylesheets
+    can't load, so text hidden by a class in an external stylesheet would show up as visible.
+    """
+    if html is not None:
+        if not is_url(page) or page == PLACEHOLDER_BASE:
+            page, offline = PLACEHOLDER_BASE, True
+        target, raw = page, html
+    else:
+        target, raw = load_source(page, timeout)
+    rep = render(target, raw, offline, explore, timeout, emit=emit, html=html)
     findings = build_findings(rep, static_texts(raw), raw)
     stats = {**rep["stats"], "blockedRequests": rep["blockedRequests"]}
     out = {"file": page if is_url(page) else str(Path(page).resolve()), "summary": summarize(findings),

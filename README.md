@@ -47,6 +47,25 @@ claude mcp add safe-fetch -- ~/.claude/skills/html-hidden-text-check/.venv/bin/p
   ~/.claude/skills/html-hidden-text-check/scripts/mcp_server.py
 ```
 
+### Pipeline mode: keep your fetcher, add the filter
+
+safe-fetch isn't a crawler. Keep Firecrawl, Crawl4AI, `requests` or your crawl cache for fetching, retries,
+proxies, PDFs and scale, and put safe-fetch between the HTML and the model:
+
+```python
+from safe_fetch import filter_html, agent_text
+res = filter_html(html, base_url=url)   # html from any fetcher; url it came from
+prompt_text = agent_text(res)          # only what a person would see
+```
+
+```bash
+curl -s "$URL" | safe_fetch.py --html - --base-url "$URL"
+```
+
+The HTML is rendered as if served from `base_url`, so the page's own stylesheets load and class-based hiding
+applies. Without a base URL, text hidden by an external stylesheet can't be detected, and the output says so.
+The MCP server exposes this as `filter_html(html, base_url)`. See `examples/pipeline.py`.
+
 In a head-to-head test, the same Claude Code agent was asked to summarize the page three times with WebFetch and three times with safe-fetch. With WebFetch, the hidden flight steps reached the agent all 3 times. With safe-fetch, 0 times.
 
 ## Install
@@ -78,7 +97,7 @@ Exit codes: `0` clean, `1` hidden text found (high or medium), `2` error.
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest -q -n auto      # 117 tests: 33 attack pages, 13 clean pages, rules, CLI, safe-fetch
+.venv/bin/python -m pytest -q -n auto      # 125 tests: 33 attack pages, 13 clean pages, rules, CLI, safe-fetch, pipeline mode
 .venv/bin/python tests/run_fixtures.py --compare
 claude plugin eval . --allow-tools Bash Write --trust-plugin --no-publish   # light skill-behaviour evals
 ```
